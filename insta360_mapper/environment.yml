@@ -1,0 +1,8 @@
+# conda env create -f environment.yml && conda activate insta360_mapper && ./setup_env.sh
+# (the pip packages are in requirements.txt; setup_env.sh installs them + hloc + LightGlue)
+name: insta360_mapper
+channels: [conda-forge]
+dependencies:
+  - python=3.11
+  - pip
+  - git

@@ -1,0 +1,6 @@
+input/*
+!input/README.md
+output/*
+!output/README.md
+third_party/
+__pycache__/

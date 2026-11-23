@@ -1,0 +1,110 @@
+# insta360_mapper — Insta360 recording in, VPS map out (no LiDAR)
+
+```
+insta360_mapper/
+├── input/<id>/          ← YOU PUT: the recording + the camera's calibration (+ optional reference)
+├── output/
+│   ├── maps/<id>/       ← YOU GET: the map, same format as LiDAR-HLoc maps
+│   └── work/<id>/          intermediate files, logs/, eval/  (deletable)
+├── build_map.py            the one command
+└── pipeline/               the code
+```
+
+## Quick start
+
+```bash
+# once
+conda env create -f environment.yml && conda activate insta360_mapper
+./setup_env.sh                       # requirements.txt + hloc + LightGlue
+# (or in any Python 3.10 env: pip install -r requirements.txt && ./setup_env.sh)
+# (LiDAR-HLoc's vps_all env works too: conda activate vps_all; pip install rosbags)
+
+# per place
+mkdir -p input/site_floor1
+cp -r /path/to/recording/rosbag        input/site_floor1/     # ROS2 bag folder (or a ROS1 .bag)
+cp    /path/to/my_camera_kalibr.yaml   input/site_floor1/     # the camera's calibration
+python build_map.py --id site_floor1
+```
+
+Then copy `output/maps/site_floor1/` into `LiDAR-HLoc-main/maps/`. The
+localizers, nav and the server use it unchanged.
+
+**Input folder rules** (`input/README.md`): exactly one recording, exactly one
+Kalibr yaml (cam0 + cam1 with `T_cam_imu`), and optionally one `*.tum`
+reference trajectory. If a reference is there, the map is scored against it,
+written to `output/work/<id>/eval/`. It is never used to build the map.
+
+**The calibration is per camera, not per place.** Calibrate each Insta360 once
+with Kalibr (`kalibr_calibrate_cameras`, then `kalibr_calibrate_imu_camera`) and
+copy the same yaml into every input folder recorded with that camera. Supported
+models: pinhole+equidistant, pinhole+radtan, eucm.
+
+**The map** (`output/maps/<id>/`):
+
+```
+map.json                  manifest (sensor=insta360, feature confs, parameters, results)
+calibration_kalibr.yaml   the calibration it was built with
+cloud/                    trajectory.txt (TUM, IMU body, gravity-aligned, metres), all_raw_points.pcd,
+                          all_downsampled_points.pcd, topdown_xy.npy, trajectory.png
+keyframes/                images/, poses.json, feats-*.h5, global-feats-netvlad.h5, lifted-points.h5, coverage_qc.png
+export/                   map.png + map_meta.json (phone app)
+nav/                      empty: mark POIs in LiDAR-HLoc (nav/mark_points.py)
+vps_map.h5                the packaged database
+```
+
+Re-running the same command **resumes**: finished steps are skipped.
+`--redo <step>` forces a step and everything after it; `--until <step>` stops
+after one (e.g. read the bag on one machine and finish on a GPU box).
+
+## Options
+
+| option | default | when |
+|---|---|---|
+| `--label "Site, floor 1"` | the id | human-readable name in the app |
+| `--t-start S --t-end S` | whole recording | quick test on a slice |
+| `--sfm-step N` | 20 (1.5 Hz at 30 fps) | 15 for slow/twisty walks, 30 for long fast corridors |
+| `--mask-hsv '[[0,8],[170,180],110,50]'` | off | a red jacket/helmet keeps appearing in view |
+| `--local-conf superpoint_aachen` | superpoint_max | ~2.5× faster on CPU, slightly weaker |
+| `--no-loops` | loops on | quick look only: drifts ~2.5× more |
+| `--cam-topics A B --imu-topic C` | `/cam0/image_raw/compressed /cam1/... /imu/data_raw` | other topic names |
+| `--gt-frame cam0\|imu` | cam0 | what the optional `*.tum` describes |
+
+## Steps (`pipeline/insta360/`, details in its README)
+
+| step | | |
+|---|---|---|
+| create | `new_insta_map.py` | `output/maps/<id>/` + manifest, calibration copied in |
+| extract | `extract_frames.py` | lens JPEGs + IMU from the bag (rosbags, no ROS) |
+| views | `make_views.py` | 2 lenses × 3 upright 90° pinhole views (1280×1024), ignore-masks |
+| reconstruct | `reconstruct.py` | SuperPoint + NetVLAD, then LightGlue, rig SfM (pycolmap), **IMU metric scale + gravity**, loop-closure pairs, SfM again, IMU again |
+| keyframes | `build_keyframes.py` | keyframes, poses.json, features, triangulated `lifted-points.h5`, cloud |
+| cloud · coverage · package · export | `pipeline/mapping/`, `pipeline/server/` | copies of LiDAR-HLoc's own `new_map.py --restage`, `keyframe_coverage_qc.py`, `package_database.py`, `export_map.py`, so the output is exactly the format that repo expects |
+| eval (if a `*.tum` is in the input) | `eval_against_gt.py` | ATE, scale error, held-out frames localized with LiDAR-HLoc's `localize.py` |
+
+## Checks to read in the output
+
+- **`IMU |g|`**: the scale fit does not force gravity to 9.81, so getting
+  ≈9.81 back confirms calibration, timing and reconstruction. Off by more than
+  0.3 m/s², the run stops.
+- **`N/M frames`**: under 90 %, or "broke into K pieces", means part of the walk
+  is not in the map. Re-record that part, or lower `--sfm-step`.
+- **`lifted X%`**: under 15 % and localization will be weak.
+
+## Recording a place
+
+Mount the camera high with the lenses horizontal. Hold still ~5 s at the
+start, walk at normal pace, turn slowly, **close loops** (come back through
+places you've been), walk corridors both ways, and keep it lit.
+
+## Runtime
+
+GPU: features and matching take minutes; the two SfM passes are CPU, ~25 min
+each for a 2-minute walk. CPU-only: add ~1–2 h for features + NetVLAD.
+
+## Keeping in sync with LiDAR-HLoc
+
+`pipeline/mapdb.py` (output paths adapted to `output/`),
+`pipeline/mapping/{new_map,keyframe_coverage_qc,package_database}.py`,
+`pipeline/server/export_map.py`, `pipeline/nav/{build_nav_graph,levels,route_steps}.py`
+and `pipeline/localization/localize.py` are **copies** from LiDAR-HLoc-main
+(taken 2026-11-23). If that repo changes the map format, copy them again.
