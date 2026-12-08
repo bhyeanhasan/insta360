@@ -34,8 +34,8 @@ python build_map.py --id <MAP_ID>      # reads input/<MAP_ID>/, writes output/ma
 |---|---|---|
 | poses | FAST-LIO2 | rig SfM + IMU scale/gravity, loop-closed |
 | keyframes | 1 fisheye → 1 pinhole, every 0.5 m / 10° | 2 fisheyes → 6 pinholes, every `sfm_step` frames (~0.8 m at walking speed) |
-| keyframe 3D | LiDAR depth under each keypoint (~90 % of keypoints) | triangulated SfM points (~40 %), track ≥ 3, error ≤ 2 px |
-| cloud | dense LiDAR | sparse SfM points (map.png is grainier) |
+| keyframe 3D | LiDAR depth under each keypoint (~90 % of keypoints) | triangulated SfM points (~40 %), track ≥ 3, error ≤ 2 px; `dense-cloud` branch: + depth-map depth under the other keypoints (`dense.py`) |
+| cloud | dense LiDAR | sparse SfM points (map.png is grainier); `dense-cloud` branch: dense multi-view stereo |
 | world frame | gravity-aligned, metres | gravity-aligned, metres (scale from the IMU) |
 
 `poses.json` keeps every key the LiDAR version has (`t/q_world_cam`,

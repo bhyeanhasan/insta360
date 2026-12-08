@@ -71,21 +71,33 @@ after one (e.g. read the bag on one machine and finish on a GPU box).
 
 ## Dense point cloud (this branch: `dense-cloud`, needs an NVIDIA GPU)
 
-The normal map cloud is the **sparse** SfM cloud: points only where SuperPoint found a
-keypoint, so plain walls and floors are nearly empty. On this branch an extra step,
+On `master` the map's 3D comes only from SfM triangulation: about 40% of keypoints get a
+3D point (the LiDAR pipeline lifts ~90% by reading LiDAR depth under each keypoint), and the
+cloud has points only where SuperPoint found keypoints. On this branch an extra step,
 `dense`, runs after `keyframes`:
 
 1. **Depth maps:** COLMAP PatchMatch stereo computes a depth map for every view from the
    same camera poses (GPU).
-2. **Fusion:** the depth maps are fused into one coloured cloud. People, the lens edges and
+2. **Dense lift (localization):** every keypoint without an SfM point reads its depth from
+   its view's depth map, as the LiDAR lift reads LiDAR depth. Keypoints on a depth edge are
+   skipped. SfM points are kept where they exist. Before using them, the depth maps are
+   checked against the SfM on the keypoints that have both; if the median difference is
+   over 3%, the lift is not applied and `lifted-points.h5` stays SfM-only. Expect roughly
+   75–90% of keypoints lifted instead of ~40%, so more 2D–3D matches per query.
+3. **Fusion:** the depth maps are fused into one coloured cloud. People, the lens edges and
    the static mask are left out, using the same masks as the SfM features.
-3. **Cleaning:** points farther than 15 m from every camera position are dropped (glass,
+4. **Cleaning:** points farther than 15 m from every camera position are dropped (glass,
    windows, stray points). Then a 1 cm voxel grid, then statistical outlier removal.
 
-It writes `cloud/dense_points.pcd` and makes it the map cloud (`all_raw_points.pcd`), so the
-downsampled cloud, `topdown_xy.npy` and `export/map.png` are built from it. The sparse cloud
-stays in `cloud/sparse_points.pcd`. **Localization data is unchanged** (keyframes,
-features, `lifted-points.h5`), so localization behaves exactly as on `master`.
+**The map format is unchanged.** Same files, same names, same schemas:
+
+- `keyframes/lifted-points.h5` keeps `kp_idx, xyz, depth, px_offset, reproj_err` per keyframe,
+  just with more keypoints in it.
+- `cloud/all_raw_points.pcd` is the dense cloud (x y z rgb, as before). The downsampled cloud,
+  `topdown_xy.npy`, `vps_map.h5` and `export/` are built from these as usual.
+
+Two extra files are left beside them: `cloud/dense_points.pcd` (the same dense cloud) and
+`cloud/sparse_points.pcd` (the SfM cloud). Your hloc system needs no change.
 
 The sparse cloud is also cleaned on this branch: `build_keyframes.py` drops SfM points
 farther than 15 m from the path (`--cloud-max-range`). That affects the cloud only, not the
@@ -109,10 +121,12 @@ python build_map.py --id office_new --no-dense      # as on master
 python build_map.py --id office_new --dense-args "--max-range 20 --voxel 0.02"
 ```
 
-To reuse a map already built elsewhere (skips the 4-hour reconstruction), copy both
-`output/maps/<id>/` and `output/work/<id>/` from that machine; the run then starts at
-`dense`. The depth maps are cached in `output/work/<id>/dense/`, so re-runs only redo
-fusion and cleaning (`--dense-args --redo-mvs` recomputes them).
+To reuse a map already built elsewhere (skips the 4-hour reconstruction), copy
+`input/<id>/` (the recording must be there), `output/maps/<id>/` and `output/work/<id>/`
+from that machine. The run then only re-checks the reconstruction, rebuilds the keyframes
+(about a minute) and goes on to `dense`. The depth maps are cached in `output/work/<id>/dense/`, so re-runs only redo
+lift, fusion and cleaning (`--dense-args --redo-mvs` recomputes them; a changed SfM, e.g.
+`--camera-height`, recomputes them automatically).
 
 Using a COLMAP binary instead of pycolmap-cuda12 (it must be built with CUDA, version 3.12 or newer):
 `--colmap /path/to/colmap`, or Docker:
@@ -128,9 +142,13 @@ Using a COLMAP binary instead of pycolmap-cuda12 (it must be built with CUDA, ve
 | `--cache-gb` | 16 | RAM for depth maps during fusion |
 | `--gpu` | -1 | GPU index(es), -1 = all |
 | `--keep-sparse-cloud` | off | write `dense_points.pcd` only; the map cloud stays sparse |
+| `--no-lift` | off | do not add depth-map 3D to keypoints (`lifted-points.h5` as on master) |
+| `--lift-edge-tol` | 0.015 | a keypoint's 3×3 depth neighbourhood must agree within 1.5% |
+| `--lift-check-tol` | 0.03 | depth maps vs SfM: max median difference to accept the lift |
 
 **Rough cost** for 275 instants (1,650 views): depth maps 1–2 h on one recent GPU, fusion
-10–30 min on the CPU, 10–20 GB of disk in `output/work/<id>/dense/`. To get more
+10–30 min on the CPU, 10–20 GB of disk in `output/work/<id>/dense/`. `vps_map.h5` roughly
+doubles in size (more lifted keypoints). To get more
 points *from the same SfM*, also try `--sfm-step 10` (twice as many instants; about twice
 the time everywhere).
 

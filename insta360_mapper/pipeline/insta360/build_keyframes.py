@@ -168,6 +168,7 @@ def main():
                         'q_world_cam': Rotation.from_matrix(T_wc[:3, :3]).as_quat().tolist(),
                         't_world_odom': T_wi[:3, 3].tolist(),
                         'q_world_odom': Rotation.from_matrix(T_wi[:3, :3]).as_quat().tolist()})
+    shutil.copy2(m.lifted, S / 'lifted-sfm.h5')     # SfM-only lift, the base dense.py adds to
     e = np.concatenate(errs) if errs else np.zeros(1)
     print(f'keyframes: {len(kfs)} views; lifted {n_lift}/{n_kp} keypoints '
           f'({100 * n_lift / max(n_kp, 1):.1f}%), median reproj {np.median(e):.2f} px')

@@ -28,7 +28,10 @@ python -m pip install "lightglue @ git+https://github.com/cvg/LightGlue@eb42fee2
 # PatchMatch stereo. Auto when nvidia-smi is found; force with GPU=1, skip with GPU=0.
 if [[ "${GPU:-auto}" == 1 || ( "${GPU:-auto}" == auto && "$(uname)" == Linux && -x "$(command -v nvidia-smi)" ) ]]; then
     PV=$(python -c "import pycolmap; print(pycolmap.__version__)")
+    # both packages install the same 'pycolmap' module folder: remove the CPU one, then
+    # (re)install the CUDA one with --force-reinstall so its files are really there
     python -m pip uninstall -y pycolmap
     python -m pip install "pycolmap-cuda12==${PV}" || python -m pip install "pycolmap-cuda12>=4.1,<5"
+    python -m pip install --force-reinstall --no-deps "pycolmap-cuda12==$(python -m pip show pycolmap-cuda12 | awk '/^Version/{print $2}')"
 fi
 python -c "import torch, hloc, lightglue, pycolmap, open3d, cv2, rosbags, telemetry_parser, imageio_ffmpeg, onnxruntime; print('ok | torch cuda:', torch.cuda.is_available(), '| pycolmap', pycolmap.__version__, '| pycolmap cuda (dense cloud):', getattr(pycolmap, 'has_cuda', False))"

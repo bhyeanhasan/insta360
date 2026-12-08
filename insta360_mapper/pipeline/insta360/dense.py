@@ -3,11 +3,18 @@
 
 The sparse SfM cloud only has points where SuperPoint found a keypoint. This step
 computes a depth map for every view (COLMAP PatchMatch stereo, NVIDIA GPU) from the
-SAME camera poses, fuses them into one dense coloured cloud, and cleans it. The
-localization data (keyframes, features, lifted-points.h5) is not touched: only the
-map's point cloud gets denser.
+SAME camera poses, and uses them twice:
+
+ 1. Dense lift (what makes localization LiDAR-like): the LiDAR pipeline gives 3D to a
+    keypoint by reading the LiDAR depth under it (~90% of keypoints); the SfM alone
+    only triangulates ~40%. Here every keypoint without an SfM point reads its depth
+    from the view's depth map, so most keypoints get 3D. Same lifted-points.h5 schema
+    (kp_idx, xyz, depth, px_offset, reproj_err); SfM points are kept where they exist.
+    Checked first: on keypoints that have both, depth map vs SfM must agree.
+ 2. Dense cloud: the depth maps are fused into one coloured cloud and cleaned.
 
   output/work/<id>/dense/            COLMAP dense workspace (images, depth maps, fused.ply)
+  output/maps/<id>/keyframes/lifted-points.h5  SfM + depth-map 3D per keypoint (same schema)
   output/maps/<id>/cloud/dense_points.pcd     the cleaned dense cloud
   output/maps/<id>/cloud/all_raw_points.pcd   replaced by the dense cloud (the sparse one
                                               stays in cloud/sparse_points.pcd), so the
@@ -26,7 +33,8 @@ Needs CUDA, one of:
   pycolmap built with CUDA   pip uninstall -y pycolmap && pip install pycolmap-cuda12
   COLMAP binary with CUDA    --colmap /path/to/colmap   (or a docker wrapper, see README)
 
-The depth maps are kept: a re-run only redoes fusion + cleaning (--redo-mvs to recompute).
+The depth maps are kept: a re-run with the same SfM only redoes lift, fusion and cleaning
+(--redo-mvs recomputes them; a changed SfM, e.g. --camera-height, does so automatically).
 
     python pipeline/insta360/dense.py --map <id>
 """
@@ -35,6 +43,7 @@ if sys.platform == 'darwin':
     os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 
 import argparse
+import hashlib
 import json
 import shlex
 import shutil
@@ -43,13 +52,14 @@ import time
 from pathlib import Path
 
 import cv2
+import h5py
 import numpy as np
 import pycolmap
 from scipy.spatial import cKDTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # pipeline/ on the path
 
-from insta360.insta_common import load_map, params, parse_view_name, work_dir
+from insta360.insta_common import kf_name, load_map, params, parse_view_name, work_dir
 from insta360.build_keyframes import write_pcd
 
 
@@ -153,6 +163,130 @@ def read_ply(path):
     return xyz, rgb
 
 
+def read_colmap_array(path):
+    """COLMAP depth/normal map (.bin): 'w&h&c&' then float32, column-major -> (h, w[, c])."""
+    with open(path, 'rb') as f:
+        head = b''
+        while head.count(b'&') < 3:
+            head += f.read(1)
+        w, h, c = (int(x) for x in head.split(b'&')[:3])
+        a = np.fromfile(f, np.float32)
+    return a.reshape((w, h, c), order='F').transpose(1, 0, 2).squeeze()
+
+
+def fingerprint(model_dir):
+    """What the depth maps depend on: every posed view's name, pose and intrinsics, rounded
+    (0.1 mm, 1e-6 rad) so that re-writing the same SfM (reconstruct.py does on every run)
+    does not count as a change, while a re-scale (--camera-height) or a new SfM does."""
+    rec = pycolmap.Reconstruction(model_dir)
+    h = hashlib.md5()
+    for im in sorted((im for im in rec.images.values() if im.has_pose), key=lambda im: im.name):
+        M = im.cam_from_world().matrix()
+        cam = rec.cameras[im.camera_id]
+        h.update(im.name.encode())
+        h.update((np.round(M[:, :3], 6) + 0.0).tobytes() + (np.round(M[:, 3], 4) + 0.0).tobytes())
+        h.update((np.round(np.asarray(cam.params, float), 3) + 0.0).tobytes() + f'{cam.width}x{cam.height}'.encode())
+    return h.hexdigest()
+
+
+def sample_depth(dm, u, v, rel_tol):
+    """Depth at keypoints (u, v in depth-map pixels): the centre pixel, accepted only when it
+    is valid and at least 6 of its 3x3 neighbours agree within rel_tol (rejects keypoints on
+    a depth edge, where foreground/background are ambiguous). 0 = no depth."""
+    H, W = dm.shape
+    ui = np.clip(np.round(u).astype(int), 1, W - 2)
+    vi = np.clip(np.round(v).astype(int), 1, H - 2)
+    d = dm[vi, ui]
+    agree = np.zeros(len(d), int)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            n = dm[vi + dy, ui + dx]
+            agree += (n > 0) & (np.abs(n - d) <= rel_tol * d)
+    ok = (d > 0) & (agree >= 6) & (u >= 0) & (v >= 0) & (u <= W - 1) & (v <= H - 1)
+    return np.where(ok, d, 0.0)
+
+
+def dense_lift(m, rec, dsp, D, base, max_range, rel_tol, check_tol, force):
+    """Give 3D to keypoints without an SfM point from the views' geometric depth maps.
+    Writes m.lifted (same schema). Returns a stats dict, or None if the check failed."""
+    feats = h5py.File(m.feats, 'r')
+    src = h5py.File(base, 'r')
+    cams_d = {im.name: dsp.cameras[im.camera_id] for im in dsp.images.values()}
+    rows, check = {}, []
+    n_kp = n_sfm = n_dense = n_nodm = 0
+    for im in sorted((im for im in rec.images.values() if im.has_pose), key=lambda im: im.name):
+        s, idx = parse_view_name(im.name)
+        fn = kf_name(s, idx)
+        if fn not in feats or fn not in src:
+            continue
+        kp = feats[fn]['keypoints'][:]
+        b = {k: src[fn][k][:] for k in src[fn].keys()}
+        n_kp += len(kp)
+        n_sfm += len(b['kp_idx'])
+        dmf = D / 'stereo' / 'depth_maps' / f'{im.name}.geometric.bin'
+        cam = cams_d.get(im.name)
+        if not dmf.exists() or cam is None:
+            rows[fn] = b
+            n_nodm += 1
+            continue
+        dm = read_colmap_array(dmf)
+        H, W = dm.shape
+        c0 = rec.cameras[im.camera_id]
+        sx, sy = W / c0.width, H / c0.height                     # view px -> depth-map px
+        u, v = (kp[:, 0] + 0.5) * sx - 0.5, (kp[:, 1] + 0.5) * sy - 0.5
+        d = sample_depth(dm, u, v, rel_tol)
+        if len(b['kp_idx']):                                      # check against the SfM
+            ds = d[b['kp_idx']]
+            k = ds > 0
+            check.append(np.abs(ds[k] - b['depth'][k]) / b['depth'][k])
+        fx, fy, cx, cy = cam.focal_length_x, cam.focal_length_y, cam.principal_point_x, cam.principal_point_y
+        new = np.ones(len(kp), bool)
+        new[b['kp_idx']] = False
+        new &= (d > 0) & (d <= max_range)
+        j = np.where(new)[0]
+        pc = np.stack([(u[j] - cx) / fx * d[j], (v[j] - cy) / fy * d[j], d[j]], 1)
+        T = im.cam_from_world().matrix()
+        xyz = (pc - T[:3, 3]) @ T[:3, :3]                       # R^T (p - t)
+        ids = np.concatenate([b['kp_idx'], j.astype(b['kp_idx'].dtype)])
+        o = np.argsort(ids, kind='stable')
+        rows[fn] = {'kp_idx': ids[o],
+                    'xyz': np.concatenate([b['xyz'], xyz.astype(np.float32)])[o],
+                    'depth': np.concatenate([b['depth'], d[j].astype(np.float32)])[o],
+                    'px_offset': np.concatenate([b['px_offset'], np.zeros(len(j), np.float32)])[o],
+                    'reproj_err': np.concatenate([b['reproj_err'], np.zeros(len(j), np.float32)])[o]}
+        n_dense += len(j)
+    feats.close()
+    src.close()
+    chk = np.concatenate(check) if check else np.zeros(0)
+    med = float(np.median(chk)) if len(chk) else float('nan')
+    within = float((chk <= 0.02).mean()) if len(chk) else 0.0
+    st = {'keypoints': n_kp, 'sfm_lifted': n_sfm, 'dense_lifted': n_dense, 'views_without_depth_map': n_nodm,
+          'check_pairs': int(len(chk)), 'check_median_rel_err': med, 'check_within_2pct': within}
+    print(f'  check on {len(chk):,} keypoints with both SfM and depth-map 3D: median depth difference '
+          f'{100 * med:.2f}%, {100 * within:.0f}% within 2%')
+    if not len(chk) or not med <= check_tol:
+        msg = (f'  !! depth maps disagree with the SfM (median {100 * med:.2f}% > {100 * check_tol:g}%) -- '
+               'NOT using them for 3D; lifted-points.h5 stays SfM-only')
+        if not force:
+            print(msg)
+            return None
+        print(msg.replace('NOT using them', 'using them anyway (--force-lift)'))
+    tmp = m.lifted.with_suffix('.tmp.h5')
+    with h5py.File(tmp, 'w') as dst:
+        for fn, r in rows.items():
+            g = dst.create_group(fn)
+            g.create_dataset('kp_idx', data=r['kp_idx'].astype(np.int32))
+            for k in ('xyz', 'depth', 'px_offset', 'reproj_err'):
+                g.create_dataset(k, data=r[k].astype(np.float32))
+    os.replace(tmp, m.lifted)
+    tot = n_sfm + n_dense
+    print(f'  lifted {tot:,}/{n_kp:,} keypoints ({100 * tot / max(n_kp, 1):.1f}%): {n_sfm:,} SfM + '
+          f'{n_dense:,} from depth maps (was {100 * n_sfm / max(n_kp, 1):.1f}%)  -> {m.lifted}')
+    if n_nodm:
+        print(f'  ({n_nodm} views had no depth map: kept their SfM 3D only)')
+    return st
+
+
 # ----------------------------------------------------------------------------- cleaning
 def voxel_down(xyz, rgb, size):
     if size <= 0:
@@ -194,6 +328,13 @@ def main():
     ap.add_argument('--keep-sparse-cloud', action='store_true',
                     help='write cloud/dense_points.pcd only; leave the map cloud (all_raw_points.pcd) sparse')
     ap.add_argument('--redo-mvs', action='store_true', help='recompute the depth maps')
+    ap.add_argument('--no-lift', action='store_true',
+                    help='do not add depth-map 3D to keypoints (lifted-points.h5 stays SfM-only)')
+    ap.add_argument('--lift-edge-tol', type=float, default=0.015,
+                    help='a keypoint\'s 3x3 depth neighbourhood must agree within this fraction')
+    ap.add_argument('--lift-check-tol', type=float, default=0.03,
+                    help='max median depth-map vs SfM difference to accept the depth maps for lifting')
+    ap.add_argument('--force-lift', action='store_true', help='lift even if the check fails')
     args = ap.parse_args()
 
     m = load_map(args.map)
@@ -211,8 +352,11 @@ def main():
     names = sorted(im.name for im in rec.images.values() if im.has_pose)
     lo, hi = C.min(0) - args.max_range, C.max(0) + args.max_range
 
-    stale = not fused.exists() or fused.stat().st_mtime < (final / 'images.bin').stat().st_mtime
-    if args.redo_mvs or stale:
+    fp, fpf, done_mvs = fingerprint(final), D / 'sfm_fingerprint.txt', D / 'depth_maps.done'
+    have_mvs = done_mvs.exists() and fpf.exists() and fpf.read_text().strip() == fp
+    if args.redo_mvs or not have_mvs:
+        if D.exists() and not args.redo_mvs:
+            print('  the SfM changed since the depth maps were made (or they are incomplete): recomputing')
         backend = pick_backend(args.colmap)
         print(f'[undistort] {len(names)} views -> {D}  (backend: {backend})')
         if D.exists():
@@ -240,8 +384,19 @@ def main():
                     '--workspace_format', 'COLMAP', '--PatchMatchStereo.max_image_size', args.max_image_size,
                     '--PatchMatchStereo.gpu_index', args.gpu, '--PatchMatchStereo.geom_consistency', 'true',
                     '--PatchMatchStereo.filter', 'true')
-        print(f'  depth maps done in {(time.time() - ts) / 60:.1f} min')
+        n_dm = len(list((D / 'stereo' / 'depth_maps').rglob('*.geometric.bin')))
+        if n_dm == 0:
+            raise SystemExit('PatchMatch produced no geometric depth maps -- see the log above')
+        print(f'  {n_dm}/{len(names)} depth maps in {(time.time() - ts) / 60:.1f} min')
+        fpf.write_text(fp)
+        done_mvs.touch()
+        if fused.exists():
+            fused.unlink()
+    else:
+        print(f'[stereo] depth maps already done for this SfM ({D}); --redo-mvs to recompute')
 
+    if not fused.exists():
+        backend = pick_backend(args.colmap)
         print('[fusion]', flush=True)
         ts = time.time()
         if backend == 'pycolmap':
@@ -252,6 +407,7 @@ def main():
             fo.use_cache = True
             fo.cache_size = args.cache_gb
             fo.bounding_box = (lo.astype(np.float32), hi.astype(np.float32))
+            (D / 'fused_model').mkdir(exist_ok=True)
             dense = pycolmap.stereo_fusion(D / 'fused_model', D, workspace_format='COLMAP',
                                            input_type='geometric', options=fo)
             dense.export_PLY(str(fused))
@@ -264,7 +420,25 @@ def main():
                     '--StereoFusion.cache_size', args.cache_gb, '--StereoFusion.bounding_box', box)
         print(f'  fused in {(time.time() - ts) / 60:.1f} min')
     else:
-        print(f'[stereo] depth maps + fusion already done ({fused}); --redo-mvs to recompute')
+        print(f'[fusion] already done ({fused})')
+
+    # ---- dense lift (3D for keypoints the SfM did not triangulate)
+    lift = None
+    base = work / 'sfm' / 'lifted-sfm.h5'           # build_keyframes' SfM-only lift
+    if not base.exists() and m.lifted.exists():
+        shutil.copy2(m.lifted, base)                 # keyframes from before this branch
+    if args.no_lift:
+        if base.exists():
+            shutil.copy2(base, m.lifted)
+        print('[lift] skipped (--no-lift): lifted-points.h5 is SfM-only')
+    elif not base.exists() or not m.feats.exists():
+        print('[lift] skipped: run build_keyframes.py first')
+    else:
+        print('[lift] 3D for keypoints from the depth maps', flush=True)
+        lift = dense_lift(m, rec, pycolmap.Reconstruction(D / 'sparse'), D, base, args.max_range,
+                          args.lift_edge_tol, args.lift_check_tol, args.force_lift)
+        if lift is None:
+            shutil.copy2(base, m.lifted)
 
     # ---- clean
     xyz, rgb = read_ply(fused)
@@ -290,7 +464,7 @@ def main():
             shutil.copy2(m.cloud_raw, sparse)
         shutil.copy2(out, m.cloud_raw)
         print(f'-> {m.cloud_raw} is now the dense cloud (sparse kept in {sparse.name})')
-    info = {'fused_points': int(n0), 'points': int(len(xyz)), 'max_range_m': args.max_range,
+    info = {'lift': lift, 'fused_points': int(n0), 'points': int(len(xyz)), 'max_range_m': args.max_range,
             'voxel_m': args.voxel, 'min_views': args.min_views, 'map_cloud': not args.keep_sparse_cloud}
     (work / 'dense_report.json').write_text(json.dumps(info, indent=1))
     print(f'dense cloud done in {(time.time() - t0) / 60:.1f} min')
