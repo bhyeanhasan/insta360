@@ -1,0 +1,48 @@
+# insta360_mapper -- Python packages.  Needs Python 3.10, 3.11 or 3.12
+# (open3d has no wheels for 3.13+; scipy/numpy would then try to compile from source).
+#
+#   ./setup_env.sh                (checks the Python version, installs this + hloc + LightGlue)
+#
+# Ranges, not exact pins, so pip always finds a ready-made wheel for your OS/Python.
+# LiDAR-HLoc's vps_all uses: torch 2.11.0, kornia 0.8.2, pycolmap 4.1.0, rosbags 0.11.3,
+# scipy 1.15.3, h5py 3.16.0, open3d 0.19.0 -- all inside these ranges.
+#
+# GPU (Linux + NVIDIA): install the CUDA build of torch FIRST, then this file:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# macOS / CPU: nothing extra, PyPI's torch is used (runs on CPU: slower, same result).
+
+torch>=2.2
+torchvision>=0.17
+kornia>=0.7
+
+# 3D reconstruction with camera rigs (needs the rigs/frames API of pycolmap 4.x)
+# Dense cloud on Linux + NVIDIA: setup_env.sh swaps this for pycolmap-cuda12 (same API + CUDA
+# PatchMatch stereo). By hand:  pip uninstall -y pycolmap && pip install pycolmap-cuda12
+pycolmap>=4.1,<5
+
+# reading the Insta360 bag (ROS1 or ROS2) without ROS
+rosbags>=0.10
+
+# reading raw .insv files: IMU, frame times and factory calibration from the trailer;
+# imageio-ffmpeg brings an ffmpeg that decodes the HEVC lens streams (no brew install needed)
+telemetry-parser>=0.4
+imageio-ffmpeg>=0.5
+
+# masking people (incl. the person holding the camera) -- runs models/*.onnx
+onnxruntime>=1.17
+
+numpy>=1.24,<3
+scipy>=1.10
+pandas>=2.0
+pyyaml>=6.0
+h5py>=3.8
+opencv-python>=4.8
+open3d>=0.18
+matplotlib>=3.7
+tqdm
+
+# --- NOT installable from this file, done by setup_env.sh:
+#   hloc       -- editable install of https://github.com/cvg/Hierarchical-Localization
+#                 (loads SuperPoint/NetVLAD code from its git submodules, so it must be a
+#                 recursive clone + `pip install -e`)
+#   lightglue  -- pinned commit eb42fee2d71449efb0aa5c10549752b5d75384d8, as in LiDAR-HLoc
