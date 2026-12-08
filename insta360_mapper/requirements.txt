@@ -16,6 +16,8 @@ torchvision>=0.17
 kornia>=0.7
 
 # 3D reconstruction with camera rigs (needs the rigs/frames API of pycolmap 4.x)
+# Dense cloud on Linux + NVIDIA: setup_env.sh swaps this for pycolmap-cuda12 (same API + CUDA
+# PatchMatch stereo). By hand:  pip uninstall -y pycolmap && pip install pycolmap-cuda12
 pycolmap>=4.1,<5
 
 # reading the Insta360 bag (ROS1 or ROS2) without ROS

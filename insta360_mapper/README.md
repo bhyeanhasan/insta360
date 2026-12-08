@@ -69,6 +69,71 @@ Re-running the same command **resumes**: finished steps are skipped.
 `--redo <step>` forces a step and everything after it; `--until <step>` stops
 after one (e.g. read the bag on one machine and finish on a GPU box).
 
+## Dense point cloud (this branch: `dense-cloud`, needs an NVIDIA GPU)
+
+The normal map cloud is the **sparse** SfM cloud: points only where SuperPoint found a
+keypoint, so plain walls and floors are nearly empty. On this branch an extra step,
+`dense`, runs after `keyframes`:
+
+1. **Depth maps:** COLMAP PatchMatch stereo computes a depth map for every view from the
+   same camera poses (GPU).
+2. **Fusion:** the depth maps are fused into one coloured cloud. People, the lens edges and
+   the static mask are left out, using the same masks as the SfM features.
+3. **Cleaning:** points farther than 15 m from every camera position are dropped (glass,
+   windows, stray points). Then a 1 cm voxel grid, then statistical outlier removal.
+
+It writes `cloud/dense_points.pcd` and makes it the map cloud (`all_raw_points.pcd`), so the
+downsampled cloud, `topdown_xy.npy` and `export/map.png` are built from it. The sparse cloud
+stays in `cloud/sparse_points.pcd`. **Localization data is unchanged** (keyframes,
+features, `lifted-points.h5`), so localization behaves exactly as on `master`.
+
+The sparse cloud is also cleaned on this branch: `build_keyframes.py` drops SfM points
+farther than 15 m from the path (`--cloud-max-range`). That affects the cloud only, not the
+lifted 3D points.
+
+**Setup on the GPU machine** (Linux, NVIDIA driver, CUDA 12):
+
+```bash
+git clone https://github.com/bhyeanhasan/insta360.git && cd insta360
+git checkout dense-cloud && cd insta360_mapper
+python3.12 -m venv .venv && source .venv/bin/activate
+./setup_env.sh          # on Linux with nvidia-smi it installs pycolmap-cuda12 (GPU stereo)
+                        # last line must say: pycolmap cuda (dense cloud): True
+```
+
+**Run:**
+
+```bash
+python build_map.py --id office_new                 # full pipeline incl. dense (SuperPoint etc. also use the GPU)
+python build_map.py --id office_new --no-dense      # as on master
+python build_map.py --id office_new --dense-args "--max-range 20 --voxel 0.02"
+```
+
+To reuse a map already built elsewhere (skips the 4-hour reconstruction), copy both
+`output/maps/<id>/` and `output/work/<id>/` from that machine; the run then starts at
+`dense`. The depth maps are cached in `output/work/<id>/dense/`, so re-runs only redo
+fusion and cleaning (`--dense-args --redo-mvs` recomputes them).
+
+Using a COLMAP binary instead of pycolmap-cuda12 (it must be built with CUDA, version 3.12 or newer):
+`--colmap /path/to/colmap`, or Docker:
+`--colmap "docker run --gpus all -v $PWD:$PWD -w $PWD colmap/colmap:latest colmap"`.
+
+| `dense.py` option | default | |
+|---|---|---|
+| `--max-image-size` | 1280 | depth map resolution (the views are 1280×1024) |
+| `--src-images` | 20 | source views per depth map |
+| `--min-views` | 3 | a fused point must be seen by this many views |
+| `--max-range` | 15 | m from the nearest camera position |
+| `--voxel` | 0.01 | m; 0 keeps every fused point |
+| `--cache-gb` | 16 | RAM for depth maps during fusion |
+| `--gpu` | -1 | GPU index(es), -1 = all |
+| `--keep-sparse-cloud` | off | write `dense_points.pcd` only; the map cloud stays sparse |
+
+**Rough cost** for 275 instants (1,650 views): depth maps 1–2 h on one recent GPU, fusion
+10–30 min on the CPU, 10–20 GB of disk in `output/work/<id>/dense/`. To get more
+points *from the same SfM*, also try `--sfm-step 10` (twice as many instants; about twice
+the time everywhere).
+
 ## Options
 
 | option | default | when |
@@ -91,6 +156,7 @@ after one (e.g. read the bag on one machine and finish on a GPU box).
 | views | `make_views.py` | 2 lenses × 3 upright 90° pinhole views (1280×1024), ignore-masks |
 | reconstruct | `reconstruct.py` | SuperPoint + NetVLAD, then LightGlue, rig SfM (pycolmap), **IMU metric scale + gravity**, loop-closure pairs, SfM again, IMU again |
 | keyframes | `build_keyframes.py` | keyframes, poses.json, features, triangulated `lifted-points.h5`, cloud |
+| dense (GPU; `--no-dense` skips) | `dense.py` | PatchMatch depth maps + fusion + cleaning → `cloud/dense_points.pcd`, becomes the map cloud |
 | cloud · coverage · package · export | `pipeline/mapping/`, `pipeline/server/` | copies of LiDAR-HLoc's own `new_map.py --restage`, `keyframe_coverage_qc.py`, `package_database.py`, `export_map.py`, so the output is exactly the format that repo expects |
 | eval (if a `*.tum` is in the input) | `eval_against_gt.py` | ATE, scale error, held-out frames localized with LiDAR-HLoc's `localize.py` |
 

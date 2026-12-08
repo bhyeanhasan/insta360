@@ -24,4 +24,11 @@ mkdir -p third_party
 python -m pip install -e third_party/Hierarchical-Localization
 # after hloc: hloc pulls the latest LightGlue as a dependency; the pinned commit must win
 python -m pip install "lightglue @ git+https://github.com/cvg/LightGlue@eb42fee2d71449efb0aa5c10549752b5d75384d8"
-python -c "import torch, hloc, lightglue, pycolmap, open3d, cv2, rosbags, telemetry_parser, imageio_ffmpeg, onnxruntime; print('ok | cuda:', torch.cuda.is_available(), '| pycolmap', pycolmap.__version__)"
+# dense cloud (Linux + NVIDIA): the CUDA build of pycolmap -- same module, same version, adds
+# PatchMatch stereo. Auto when nvidia-smi is found; force with GPU=1, skip with GPU=0.
+if [[ "${GPU:-auto}" == 1 || ( "${GPU:-auto}" == auto && "$(uname)" == Linux && -x "$(command -v nvidia-smi)" ) ]]; then
+    PV=$(python -c "import pycolmap; print(pycolmap.__version__)")
+    python -m pip uninstall -y pycolmap
+    python -m pip install "pycolmap-cuda12==${PV}" || python -m pip install "pycolmap-cuda12>=4.1,<5"
+fi
+python -c "import torch, hloc, lightglue, pycolmap, open3d, cv2, rosbags, telemetry_parser, imageio_ffmpeg, onnxruntime; print('ok | torch cuda:', torch.cuda.is_available(), '| pycolmap', pycolmap.__version__, '| pycolmap cuda (dense cloud):', getattr(pycolmap, 'has_cuda', False))"

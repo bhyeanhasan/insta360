@@ -5,7 +5,9 @@ Replaces new_map.py's staging + extract_keyframes.py + phase2_extract_features.p
 + lift_keypoints.py of the LiDAR path. From the final reconstruction it writes:
 
   cloud/trajectory.txt        IMU body poses, TUM, gravity-aligned (as FAST-LIO2's)
-  cloud/all_raw_points.pcd    the SfM points (coloured), filtered like the lift
+  cloud/all_raw_points.pcd    the SfM points (coloured), filtered like the lift, and within
+                              --cloud-max-range m of the path (also as cloud/sparse_points.pcd;
+                              dense.py replaces all_raw_points.pcd with the dense cloud)
   cloud/trajectory.png
   keyframes/images/kf_<idx>_<sensor>.jpg   every registered view
   keyframes/poses.json        same schema as extract_keyframes.py (+ sensor, frame_idx)
@@ -36,6 +38,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pycolmap
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # pipeline/ on the path
@@ -65,6 +68,8 @@ def main():
     mapdb.add_map_arg(ap)
     ap.add_argument('--min-track-len', type=int, default=None)
     ap.add_argument('--max-reproj-px', type=float, default=None)
+    ap.add_argument('--cloud-max-range', type=float, default=15.0,
+                    help='point cloud only: drop SfM points farther than this (m) from every camera')
     args = ap.parse_args()
     m = load_map(args.map)
     p = params(m, {'min_track_len': args.min_track_len, 'max_reproj_px': args.max_reproj_px})
@@ -89,8 +94,21 @@ def main():
            if P.track.length() >= p['min_track_len'] and P.error <= p['max_reproj_px']]
     xyz_all = np.array([x for x, _ in pts], np.float32).reshape(-1, 3)
     rgb_all = np.array([c for _, c in pts], np.uint8).reshape(-1, 3)
+    # the cloud only: drop points far from every camera position (glass, windows, outliers);
+    # the lifted 3D for localization keeps them
+    C = []
+    for im in rec.images.values():
+        if im.has_pose:
+            T = np.eye(4)
+            T[:3] = im.cam_from_world().matrix()
+            C.append(-T[:3, :3].T @ T[:3, 3])
+    near = cKDTree(np.array(C)).query(xyz_all, k=1)[0] <= args.cloud_max_range
+    n_far = int((~near).sum())
+    xyz_all, rgb_all = xyz_all[near], rgb_all[near]
     write_pcd(m.cloud_raw, xyz_all, rgb_all)
-    print(f'cloud: {len(pts)}/{rec.num_points3D()} SfM points kept -> {m.cloud_raw}')
+    write_pcd(m.cloud_raw.parent / 'sparse_points.pcd', xyz_all, rgb_all)
+    print(f'cloud: {len(xyz_all)}/{rec.num_points3D()} SfM points kept ({n_far} farther than '
+          f'{args.cloud_max_range:g} m from the path dropped) -> {m.cloud_raw}')
 
     # ---- keyframes, features, lifted 3D
     local_name = Path(raw_feats).name

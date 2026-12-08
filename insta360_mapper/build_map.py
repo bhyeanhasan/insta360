@@ -19,6 +19,7 @@ forces a step and everything after it; --until <step> stops after one.
 """
 import argparse
 import json
+import shlex
 import os
 import subprocess
 import sys
@@ -31,7 +32,7 @@ PY = sys.executable
 ENV = dict(os.environ, PYTHONUNBUFFERED='1')     # show each step's output live
 if sys.platform == 'darwin':   # macOS: torch + pycolmap both bundle libomp (OMP Error #15)
     ENV.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
-STEPS = ['create', 'extract', 'views', 'reconstruct', 'keyframes', 'cloud', 'coverage', 'package', 'export', 'eval']
+STEPS = ['create', 'extract', 'views', 'reconstruct', 'keyframes', 'dense', 'cloud', 'coverage', 'package', 'export', 'eval']
 
 
 def is_kalibr(p):
@@ -77,6 +78,12 @@ def main():
     ap.add_argument('--camera-height', type=float, default=None,
                     help='metres: set the map scale from the camera height above the floor instead of the IMU')
     ap.add_argument('--no-loops', action='store_true')
+    ap.add_argument('--no-dense', action='store_true',
+                    help='skip the dense cloud (multi-view stereo, needs an NVIDIA GPU); keep the sparse SfM cloud')
+    ap.add_argument('--colmap', default=None,
+                    help='dense: COLMAP binary with CUDA or a docker command (default: pycolmap-cuda12)')
+    ap.add_argument('--dense-args', default='',
+                    help='extra options for pipeline/insta360/dense.py, e.g. "--max-range 20 --voxel 0.02"')
     ap.add_argument('--gt-frame', default='cam0', choices=['cam0', 'imu'],
                     help='what the optional *.tum reference describes (Hilti: cam0)')
     ap.add_argument('--redo', choices=STEPS, default=None, help='force this step and all after it')
@@ -142,6 +149,9 @@ def main():
     lifted, report = map_dir / 'keyframes' / 'lifted-points.h5', work / 'sfm' / 'report.json'
     run('keyframes', 'insta360/build_keyframes.py', *m_arg,
         skip_if=lambda: lifted.exists() and lifted.stat().st_mtime > report.stat().st_mtime)
+    if not args.no_dense:
+        da = m_arg + (['--colmap', args.colmap] if args.colmap else []) + shlex.split(args.dense_args)
+        run('dense', 'insta360/dense.py', *da)        # depth maps are cached; re-runs only re-fuse/clean
     td, raw = map_dir / 'cloud' / 'topdown_xy.npy', map_dir / 'cloud' / 'all_raw_points.pcd'
     run('cloud', 'mapping/new_map.py', '--id', mid, '--restage',
         skip_if=lambda: td.exists() and td.stat().st_mtime > raw.stat().st_mtime)
