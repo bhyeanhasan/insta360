@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Insta360 recording -> VPS map, one command, no LiDAR.
 
-    input/<id>/                     YOU PUT: one recording + its calibration
-        rosbag/ (metadata.yaml + .db3/.mcap)  or  *.bag
-        *.yaml                      Kalibr camchain-imucam (cam0, cam1, T_cam_imu)
+    input/<id>/                     YOU PUT: one recording (+ its calibration)
+        *.insv                      a raw Insta360 recording (straight off the camera's card)
+          or rosbag/ (metadata.yaml + .db3/.mcap)  or  *.bag
+        *.yaml                      Kalibr camchain-imucam (cam0, cam1, T_cam_imu):
+                                    REQUIRED for a bag, OPTIONAL for .insv (automatic otherwise)
         *.tum  (optional)           reference trajectory -> the map is scored against it
 
     python build_map.py --id <id>
@@ -44,18 +46,21 @@ def scan_input(d):
     """-> (bag, calibration, ground truth or None) from one input folder."""
     if not d.is_dir():
         raise SystemExit(f'no input folder {d} -- create it and put the recording + calibration in it')
-    bags = [p.parent for p in d.rglob('metadata.yaml')] + list(d.rglob('*.bag'))
+    insv = [p for p in d.rglob('*') if p.suffix.lower() == '.insv']
+    bags = [p.parent for p in d.rglob('metadata.yaml')] + list(d.rglob('*.bag')) + insv
     if len(bags) != 1:
-        raise SystemExit(f'{d}: expected exactly one recording (a ROS2 bag folder with metadata.yaml, '
-                         f'or a .bag), found {len(bags)}: {[str(b.relative_to(ROOT)) for b in bags]}')
+        hint = (' -- this looks like a dual-file .insv recording (one file per lens), which is not '
+                'supported yet' if len(insv) == 2 else '')
+        raise SystemExit(f'{d}: expected exactly one recording (a .insv file, a ROS2 bag folder with '
+                         f'metadata.yaml, or a .bag), found {len(bags)}: {[str(b.relative_to(ROOT)) for b in bags]}{hint}')
     cal = [p for p in d.rglob('*.yaml') if p.name != 'metadata.yaml' and is_kalibr(p)]
-    if len(cal) != 1:
-        raise SystemExit(f'{d}: expected exactly one Kalibr calibration yaml (cam0 + cam1 with T_cam_imu), '
-                         f'found {len(cal)}: {[str(c.relative_to(ROOT)) for c in cal]}')
+    if len(cal) > 1 or (len(cal) == 0 and not insv):
+        raise SystemExit(f'{d}: expected exactly one Kalibr calibration yaml (cam0 + cam1 with T_cam_imu)'
+                         f'{"" if not insv else " or none"}, found {len(cal)}: {[str(c.relative_to(ROOT)) for c in cal]}')
     gt = list(d.rglob('*.tum'))
     if len(gt) > 1:
         raise SystemExit(f'{d}: more than one *.tum reference trajectory: {gt}')
-    return bags[0], cal[0], (gt[0] if gt else None)
+    return bags[0], (cal[0] if cal else None), (gt[0] if gt else None)
 
 
 def main():
@@ -69,6 +74,8 @@ def main():
     ap.add_argument('--sfm-step', type=int, default=None, help='keyframe every Nth camera frame (default 20)')
     ap.add_argument('--mask-hsv', default=None, help='colour to ignore, e.g. \'[[0,8],[170,180],110,50]\' = red')
     ap.add_argument('--local-conf', default=None, help='hloc features (default superpoint_max)')
+    ap.add_argument('--camera-height', type=float, default=None,
+                    help='metres: set the map scale from the camera height above the floor instead of the IMU')
     ap.add_argument('--no-loops', action='store_true')
     ap.add_argument('--gt-frame', default='cam0', choices=['cam0', 'imu'],
                     help='what the optional *.tum reference describes (Hilti: cam0)')
@@ -82,7 +89,8 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     bag, calib, gt = scan_input(inp)
     print(f'input      : {inp.relative_to(ROOT)}/\n  recording  : {bag.relative_to(ROOT)}\n'
-          f'  calibration: {calib.relative_to(ROOT)}\n  reference  : {gt.relative_to(ROOT) if gt else "none (no scoring)"}')
+          f'  calibration: {calib.relative_to(ROOT) if calib else "automatic (from the .insv + the recording)"}\n'
+          f'  reference  : {gt.relative_to(ROOT) if gt else "none (no scoring)"}')
     print(f'output     : {map_dir.relative_to(ROOT)}/   (work: {work.relative_to(ROOT)}/)')
     redo = set(STEPS[STEPS.index(args.redo):]) if args.redo else set()
     t_all = time.time()
@@ -112,18 +120,24 @@ def main():
     if not (map_dir / 'map.json').exists():
         extra = (['--cam-topics', *args.cam_topics] if args.cam_topics else []) \
             + (['--imu-topic', args.imu_topic] if args.imu_topic else [])
-        run('create', 'insta360/new_insta_map.py', '--id', mid, '--bag', bag, '--calibration', calib,
-            '--label', args.label or mid, *extra)
+        run('create', 'insta360/new_insta_map.py', '--id', mid, '--bag', bag,
+            *(['--calibration', calib] if calib else []), '--label', args.label or mid, *extra)
     elif 'create' in redo:
         raise SystemExit(f'--redo create would replace {map_dir.relative_to(ROOT)}; delete it yourself first')
     ex = m_arg + (['--t-start', args.t_start] if args.t_start is not None else []) \
         + (['--t-end', args.t_end] if args.t_end is not None else [])
-    run('extract', 'insta360/extract_frames.py', *ex, skip_if=lambda: (work / 'frames' / 'imu.csv').exists())
+    extractor = 'insta360/extract_insv.py' if bag.suffix.lower() == '.insv' else 'insta360/extract_frames.py'
+    if bag.suffix.lower() == '.insv' and (args.cam_topics or args.imu_topic):
+        print('    (--cam-topics/--imu-topic are ignored for .insv)')
+    # done = frames + IMU written AND a calibration in the map (for .insv it is written last)
+    run('extract', extractor, *ex, skip_if=lambda: (work / 'frames' / 'imu.csv').exists()
+        and (map_dir / 'calibration_kalibr.yaml').exists())
     va = m_arg + (['--sfm-step', args.sfm_step] if args.sfm_step else []) \
         + (['--mask-hsv', args.mask_hsv] if args.mask_hsv else [])
     run('views', 'insta360/make_views.py', *va, skip_if=lambda: (work / 'views' / 'views_meta.json').exists())
     ra = m_arg + (['--local-conf', args.local_conf] if args.local_conf else []) \
-        + (['--no-loops'] if args.no_loops else []) + (['--force', 'features'] if 'reconstruct' in redo else [])
+        + (['--no-loops'] if args.no_loops else []) + (['--force', 'features'] if 'reconstruct' in redo else []) \
+        + (['--camera-height', str(args.camera_height)] if args.camera_height else [])
     run('reconstruct', 'insta360/reconstruct.py', *ra)        # resumes stage by stage internally
     lifted, report = map_dir / 'keyframes' / 'lifted-points.h5', work / 'sfm' / 'report.json'
     run('keyframes', 'insta360/build_keyframes.py', *m_arg,

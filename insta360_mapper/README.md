@@ -2,7 +2,7 @@
 
 ```
 insta360_mapper/
-├── input/<id>/          ← YOU PUT: the recording + the camera's calibration (+ optional reference)
+├── input/<id>/          ← YOU PUT: the recording (.insv, or a ROS bag + its calibration)
 ├── output/
 │   ├── maps/<id>/       ← YOU GET: the map, same format as LiDAR-HLoc maps
 │   └── work/<id>/          intermediate files, logs/, eval/  (deletable)
@@ -19,22 +19,35 @@ conda env create -f environment.yml && conda activate insta360_mapper
 # (or in any Python 3.10 env: pip install -r requirements.txt && ./setup_env.sh)
 # (LiDAR-HLoc's vps_all env works too: conda activate vps_all; pip install rosbags)
 
-# per place
+# per place -- straight from the camera (.insv):
 mkdir -p input/site_floor1
-cp -r /path/to/recording/rosbag        input/site_floor1/     # ROS2 bag folder (or a ROS1 .bag)
-cp    /path/to/my_camera_kalibr.yaml   input/site_floor1/     # the camera's calibration
+cp /path/to/VID_xxx.insv  input/site_floor1/
 python build_map.py --id site_floor1
+
+# ...or from a ROS bag (needs the camera's Kalibr calibration):
+cp -r /path/to/recording/rosbag        input/site_floor1/
+cp    /path/to/my_camera_kalibr.yaml   input/site_floor1/
 ```
 
 Then copy `output/maps/site_floor1/` into `LiDAR-HLoc-main/maps/`. The
 localizers, nav and the server use it unchanged.
 
-**Input folder rules** (`input/README.md`): exactly one recording, exactly one
-Kalibr yaml (cam0 + cam1 with `T_cam_imu`), and optionally one `*.tum`
-reference trajectory. If a reference is there, the map is scored against it,
+**Input folder rules** (`input/README.md`): exactly one recording (a `.insv`,
+or a ROS bag), a Kalibr yaml (required for a bag, optional for `.insv`), and
+optionally one `*.tum` reference trajectory. If a reference is there, the map is scored against it,
 written to `output/work/<id>/eval/`. It is never used to build the map.
 
-**The calibration is per camera, not per place.** Calibrate each Insta360 once
+**`.insv` (raw Insta360).** The file carries everything: both lens videos, the
+IMU (gyro + accelerometer, 1 kHz), the real capture time of every frame (so
+time-lapse recordings work) and Insta360's factory lens calibration. Without a
+yaml the calibration is automatic: factory lens intrinsics and lens-to-lens pose
+from the file, and the IMU-to-lens rotation and clock offset measured from the
+recording (image rotations matched to gyro rotations). The log reports how well
+it fits (`median residual` should be under ~1°). Needs some turning during the
+walk. Tested with an Insta360 X5 (single .insv with both lenses); older
+dual-file recordings (`_00_`/`_10_`) are not supported yet.
+
+**For a ROS bag, the calibration is per camera, not per place.** Calibrate each Insta360 once
 with Kalibr (`kalibr_calibrate_cameras`, then `kalibr_calibrate_imu_camera`) and
 copy the same yaml into every input folder recorded with that camera. Supported
 models: pinhole+equidistant, pinhole+radtan, eucm.
@@ -66,7 +79,7 @@ after one (e.g. read the bag on one machine and finish on a GPU box).
 | `--mask-hsv '[[0,8],[170,180],110,50]'` | off | a red jacket/helmet keeps appearing in view |
 | `--local-conf superpoint_aachen` | superpoint_max | ~2.5× faster on CPU, slightly weaker |
 | `--no-loops` | loops on | quick look only: drifts ~2.5× more |
-| `--cam-topics A B --imu-topic C` | `/cam0/image_raw/compressed /cam1/... /imu/data_raw` | other topic names |
+| `--cam-topics A B --imu-topic C` | `/cam0/image_raw/compressed /cam1/... /imu/data_raw` | other topic names (ROS bags only) |
 | `--gt-frame cam0\|imu` | cam0 | what the optional `*.tum` describes |
 
 ## Steps (`pipeline/insta360/`, details in its README)
@@ -74,12 +87,20 @@ after one (e.g. read the bag on one machine and finish on a GPU box).
 | step | | |
 |---|---|---|
 | create | `new_insta_map.py` | `output/maps/<id>/` + manifest, calibration copied in |
-| extract | `extract_frames.py` | lens JPEGs + IMU from the bag (rosbags, no ROS) |
+| extract | `extract_insv.py` / `extract_frames.py` | lens JPEGs + IMU (+ automatic calibration for .insv) from the recording |
 | views | `make_views.py` | 2 lenses × 3 upright 90° pinhole views (1280×1024), ignore-masks |
 | reconstruct | `reconstruct.py` | SuperPoint + NetVLAD, then LightGlue, rig SfM (pycolmap), **IMU metric scale + gravity**, loop-closure pairs, SfM again, IMU again |
 | keyframes | `build_keyframes.py` | keyframes, poses.json, features, triangulated `lifted-points.h5`, cloud |
 | cloud · coverage · package · export | `pipeline/mapping/`, `pipeline/server/` | copies of LiDAR-HLoc's own `new_map.py --restage`, `keyframe_coverage_qc.py`, `package_database.py`, `export_map.py`, so the output is exactly the format that repo expects |
 | eval (if a `*.tum` is in the input) | `eval_against_gt.py` | ATE, scale error, held-out frames localized with LiDAR-HLoc's `localize.py` |
+
+## People in view
+
+Handheld 360 recordings always contain the person holding the camera, and often
+passers-by. `make_views.py` runs a person-segmentation model (PP-HumanSeg,
+`models/`, Apache-2.0, via onnxruntime) on every view; keypoints on people are
+dropped before matching, so people never become part of the map.
+`--no-people-mask` (passed through `make_views.py`) turns it off.
 
 ## Checks to read in the output
 

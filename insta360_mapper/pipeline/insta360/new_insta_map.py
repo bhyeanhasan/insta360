@@ -32,21 +32,29 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--id', required=True, help='map id (becomes maps/<id>/)')
     ap.add_argument('--label', default=None)
-    ap.add_argument('--bag', required=True, help='ROS2 bag dir or ROS1 .bag')
-    ap.add_argument('--calibration', required=True, help='Kalibr camchain-imucam yaml (cam0, cam1 with T_cam_imu)')
+    ap.add_argument('--bag', required=True, help='ROS2 bag dir, ROS1 .bag, or an Insta360 .insv file')
+    ap.add_argument('--calibration', default=None,
+                    help='Kalibr camchain-imucam yaml (cam0, cam1 with T_cam_imu). Required for a bag; '
+                         'optional for .insv (default: automatic, from the file + the recording)')
     ap.add_argument('--cam-topics', nargs='+', default=None, help=f"default {DEFAULTS['cam_topics']}")
     ap.add_argument('--imu-topic', default=None, help=f"default {DEFAULTS['imu_topic']}")
     ap.add_argument('--set-default', action='store_true', help='write maps/DEFAULT')
     args = ap.parse_args()
 
     bag = Path(args.bag).resolve()
-    calib = Path(args.calibration).resolve()
+    kind = 'insv' if bag.suffix.lower() == '.insv' else 'rosbag'
+    if kind == 'rosbag' and not args.calibration:
+        raise SystemExit('a ROS bag needs --calibration (a Kalibr yaml)')
+    calib = Path(args.calibration).resolve() if args.calibration else None
     rel = lambda x: str(x.relative_to(mapdb.ROOT)) if x.is_relative_to(mapdb.ROOT) else str(x)
     if not bag.exists():
         raise SystemExit(f'no bag at {bag}')
-    cams = load_kalibr(calib)                       # fail now, not three stages in
-    for c, cam in cams.items():
-        print(f'{c}: {cam.model}/{cam.dist} {cam.size[0]}x{cam.size[1]}  dt_cam_imu {cam.dt*1e3:.2f} ms')
+    if calib:
+        cams = load_kalibr(calib)                   # fail now, not three stages in
+        for c, cam in cams.items():
+            print(f'{c}: {cam.model}/{cam.dist} {cam.size[0]}x{cam.size[1]}  dt_cam_imu {cam.dt*1e3:.2f} ms')
+    else:
+        print('calibration: automatic (factory lens values in the .insv + IMU rotation measured in extract)')
 
     ins = {}
     if args.cam_topics:
@@ -60,14 +68,17 @@ def main():
         world_frame=f'{args.id} Insta360 world (rig SfM + IMU metric scale, gravity-aligned), metres, single floor',
         slam='Insta360 only: rig SfM (hloc + pycolmap) with IMU scale/gravity -- insta360_mapper (pipeline/insta360)',
         source_bags=rel(bag),
-        calibration=rel(calib),
+        source_kind=kind,
+        calibration=rel(calib) if calib else 'auto',
         insta360=ins,
     )
-    shutil.copy2(calib, m.root / 'calibration_kalibr.yaml')   # the map owns its calibration
-    print(f'created {m.root}/  (calibration copied to calibration_kalibr.yaml)')
+    if calib:
+        shutil.copy2(calib, m.root / 'calibration_kalibr.yaml')   # the map owns its calibration
+    print(f'created {m.root}/' + ('  (calibration copied to calibration_kalibr.yaml)' if calib else ''))
     if args.set_default:
         print(f'default map -> {mapdb.set_default(m.id)}')
-    print(f'\nnext: python pipeline/insta360/extract_frames.py --map {m.id}')
+    nxt = 'extract_insv.py' if kind == 'insv' else 'extract_frames.py'
+    print(f'\nnext: python pipeline/insta360/{nxt} --map {m.id}')
 
 
 if __name__ == '__main__':

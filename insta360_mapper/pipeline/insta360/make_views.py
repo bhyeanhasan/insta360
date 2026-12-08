@@ -13,6 +13,12 @@ over the whole walk are the mount, the helmet or the operator, and features on
 them would move with the camera. Optional --mask-hsv masks a colour too (e.g.
 high-vis clothing). Black outside the lens circle is masked in reconstruct.py.
 
+People: every view is run through a person-segmentation model (PP-HumanSeg,
+models/, onnxruntime) and the result is saved as views/people/<sensor>/<idx>.png.
+This catches the person HOLDING the camera (handheld 360 recordings) and anyone
+walking past; reconstruct.py drops keypoints on them, so they never reach the map.
+--no-people-mask turns it off.
+
 Out: output/work/<id>/views/<sensor>/<idx>.jpg, views/masks/<sensor>.png,
      views/views_meta.json (R_cam_view per sensor, pinhole, up vector)
 
@@ -40,6 +46,33 @@ from insta360.insta_common import (map_kalibr, load_map, params, pinhole_K,
                                            remap_tables, sensors, view_rotations, work_dir)
 
 
+class PeopleSegmenter:
+    """PP-HumanSeg (OpenCV model zoo, Apache-2.0) via onnxruntime -> uint8 mask, 255 = person."""
+    MODEL = Path(__file__).resolve().parents[2] / 'models' / 'human_segmentation_pphumanseg_2023mar.onnx'
+
+    def __init__(self, dilate_px=21):
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            raise SystemExit('people masking needs onnxruntime: pip install onnxruntime '
+                             '(or run with --no-people-mask)')
+        if not self.MODEL.exists():
+            raise SystemExit(f'missing {self.MODEL} (or run with --no-people-mask)')
+        o = ort.SessionOptions()
+        o.intra_op_num_threads = 1
+        self.s = ort.InferenceSession(str(self.MODEL), o, providers=['CPUExecutionProvider'])
+        self.name = self.s.get_inputs()[0].name
+        self.k = np.ones((dilate_px, dilate_px), np.uint8)
+
+    def __call__(self, bgr):
+        x = cv2.cvtColor(cv2.resize(bgr, (192, 192), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        x = ((x.astype(np.float32) / 255.0 - 0.5) / 0.5).transpose(2, 0, 1)[None]
+        out = self.s.run(None, {self.name: x})[0][0]
+        prob = cv2.resize(out.transpose(1, 2, 0), (bgr.shape[1], bgr.shape[0]))
+        m = (prob.argmax(-1) > 0).astype(np.uint8) * 255
+        return cv2.dilate(m, self.k) if m.any() else m
+
+
 def static_mask(frames, size, thresh):
     fs = frames[::max(1, len(frames) // 100)]
     small = np.stack([cv2.resize(cv2.imread(str(f)), (size[0] // 4, size[1] // 4)).astype(np.float32)
@@ -58,6 +91,7 @@ def main():
     ap.add_argument('--hfov', type=float, default=None, help='view HFOV deg (default 90)')
     ap.add_argument('--mask-hsv', type=json.loads, default=None,
                     help='colour to ignore, JSON [[h0,h1],...,smin,vmin], e.g. \'[[0,8],[170,180],110,50]\' for red')
+    ap.add_argument('--no-people-mask', action='store_true', help='do not mask people')
     ap.add_argument('--workers', type=int, default=4)
     args = ap.parse_args()
     m = load_map(args.map)
@@ -109,6 +143,11 @@ def main():
                 jobs.append((c, idx, fpath))
     for s in sensors(p):
         (out / s).mkdir(exist_ok=True)
+    seg = None
+    if not args.no_people_mask:
+        seg = PeopleSegmenter()
+        for s in sensors(p):
+            (out / 'people' / s).mkdir(parents=True, exist_ok=True)
 
     def render(job):
         c, idx, fpath = job
@@ -118,9 +157,16 @@ def main():
             mu, mv = tables[s]
             v = cv2.remap(img, mu, mv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
             cv2.imwrite(str(out / s / f'{idx:06d}.jpg'), v, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if seg is not None:
+                m = seg(v)
+                people_px[0] += int(m.any())
+                cv2.imwrite(str(out / 'people' / s / f'{idx:06d}.png'), m)
 
+    people_px = [0]
     with ThreadPoolExecutor(args.workers) as ex:
         list(ex.map(render, jobs))
+    if seg is not None:
+        print(f'people masked in {people_px[0]} of {len(jobs) * len(p["yaws_deg"])} views')
     n_inst = len({j[1] for j in jobs})
     print(f'\n{n_inst} instants x {len(sensors(p))} views -> {out}')
     print(f'next: python pipeline/insta360/reconstruct.py --map {m.id}')

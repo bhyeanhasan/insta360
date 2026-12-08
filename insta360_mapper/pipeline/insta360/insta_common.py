@@ -123,7 +123,9 @@ def load_kalibr(path, cams=('cam0', 'cam1')):
 
 
 class FisheyeCamera:
-    """Kalibr camera: pinhole+equidistant (Kannala-Brandt), pinhole+radtan, or EUCM.
+    """Kalibr camera: pinhole+equidistant (Kannala-Brandt), pinhole+radtan, EUCM, or
+    omni (Mei / unified, Insta360's own lens model: intrinsics [xi, fx, fy, cx, cy]) with
+    radtan distortion [k1, k2, p1, p2] or [k1, k2, p1, p2, k3].
     Projection is valid beyond 90 deg for the fisheye models (Insta360 lenses ~200 deg)."""
 
     def __init__(self, b):
@@ -135,10 +137,10 @@ class FisheyeCamera:
         self.T_cam_imu = np.array(b['T_cam_imu'], float)
         self.dt = float(b.get('timeshift_cam_imu', 0.0))           # t_imu = t_cam + dt
         ok = (self.model == 'pinhole' and self.dist in ('equidistant', 'radtan', 'none')) \
-            or self.model == 'eucm'
+            or self.model == 'eucm' or (self.model == 'omni' and self.dist in ('radtan', 'none'))
         if not ok:
             raise SystemExit(f'unsupported Kalibr camera {self.model}/{self.dist} '
-                             f'(supported: pinhole-equi, pinhole-radtan, eucm)')
+                             f'(supported: pinhole-equi, pinhole-radtan, eucm, omni-radtan)')
 
     def to_dict(self):
         return {'camera_model': self.model, 'distortion_model': self.dist,
@@ -150,7 +152,15 @@ class FisheyeCamera:
         x, y, z = rays[..., 0], rays[..., 1], rays[..., 2]
         n = np.linalg.norm(rays, axis=-1)
         off_axis = np.degrees(np.arccos(np.clip(z / n, -1, 1)))
-        if self.model == 'eucm':
+        if self.model == 'omni':
+            xi, fx, fy, cx, cy = self.intr
+            den = z + xi * n
+            valid = den > 1e-9
+            den = np.where(valid, den, 1.0)
+            xs, ys = x / den, y / den
+            u, v = _radtan(xs, ys, self.D)
+            u, v = fx * u + cx, fy * v + cy
+        elif self.model == 'eucm':
             a, b, fx, fy, cx, cy = self.intr
             d = np.sqrt(b * (x * x + y * y) + z * z)
             den = a * d + (1 - a) * z
@@ -172,15 +182,36 @@ class FisheyeCamera:
                 zz = np.where(valid, z, 1.0)
                 xn, yn = x / zz, y / zz
                 if self.dist == 'radtan':
-                    k1, k2, p1, p2 = self.D[:4]
-                    r2 = xn * xn + yn * yn
-                    rad = 1 + k1 * r2 + k2 * r2 * r2
-                    xn, yn = (xn * rad + 2 * p1 * xn * yn + p2 * (r2 + 2 * xn * xn),
-                              yn * rad + p1 * (r2 + 2 * yn * yn) + 2 * p2 * xn * yn)
+                    xn, yn = _radtan(xn, yn, self.D)
                 u, v = fx * xn + cx, fy * yn + cy
         w, h = self.size
         valid &= (off_axis <= max_ray_deg) & (u >= 0) & (u < w - 1) & (v >= 0) & (v < h - 1)
         return u, v, valid
+
+
+def _radtan(x, y, D):
+    """OpenCV/Kalibr radial-tangential distortion, coefficients [k1, k2, p1, p2(, k3)]."""
+    if len(D) == 0:
+        return x, y
+    k1, k2, p1, p2 = D[:4]
+    k3 = D[4] if len(D) > 4 else 0.0
+    r2 = x * x + y * y
+    rad = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 ** 3
+    return (x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x),
+            y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y)
+
+
+def find_ffmpeg():
+    """System ffmpeg if there is one, else the one bundled with imageio-ffmpeg (pip)."""
+    import shutil
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        raise SystemExit('no ffmpeg: pip install imageio-ffmpeg (or install ffmpeg)')
 
 
 # ----------------------------------------------------------------------------- views

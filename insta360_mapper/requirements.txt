@@ -21,6 +21,14 @@ pycolmap>=4.1,<5
 # reading the Insta360 bag (ROS1 or ROS2) without ROS
 rosbags>=0.10
 
+# reading raw .insv files: IMU, frame times and factory calibration from the trailer;
+# imageio-ffmpeg brings an ffmpeg that decodes the HEVC lens streams (no brew install needed)
+telemetry-parser>=0.4
+imageio-ffmpeg>=0.5
+
+# masking people (incl. the person holding the camera) -- runs models/*.onnx
+onnxruntime>=1.17
+
 numpy>=1.24,<3
 scipy>=1.10
 pandas>=2.0

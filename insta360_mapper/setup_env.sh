@@ -24,4 +24,4 @@ mkdir -p third_party
 python -m pip install -e third_party/Hierarchical-Localization
 # after hloc: hloc pulls the latest LightGlue as a dependency; the pinned commit must win
 python -m pip install "lightglue @ git+https://github.com/cvg/LightGlue@eb42fee2d71449efb0aa5c10549752b5d75384d8"
-python -c "import torch, hloc, lightglue, pycolmap, open3d, cv2, rosbags; print('ok | cuda:', torch.cuda.is_available(), '| pycolmap', pycolmap.__version__)"
+python -c "import torch, hloc, lightglue, pycolmap, open3d, cv2, rosbags, telemetry_parser, imageio_ffmpeg, onnxruntime; print('ok | cuda:', torch.cuda.is_available(), '| pycolmap', pycolmap.__version__)"
