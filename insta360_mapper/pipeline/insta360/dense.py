@@ -137,7 +137,7 @@ def fusion_masks(views, names, out_dir, p):
     print(f'  fusion masks: {len(names)} views ({n_people} with people)')
 
 
-def write_stereo_configs(dsp, D, n_src, min_points):
+def write_stereo_configs(dsp, D, n_src, min_points, max_range):
     """patch-match.cfg / fusion.cfg with explicit lists. COLMAP takes each view's depth search
     range from the sparse points that view sees, and aborts the whole run on a view that sees
     none (plain wall, floor, everything masked). Such views are left out (no depth map), and
@@ -146,6 +146,7 @@ def write_stereo_configs(dsp, D, n_src, min_points):
     views of one instant share the camera centre: no baseline)."""
     ims = {i: im for i, im in dsp.images.items() if im.has_pose}
     npts, centre, inst = {}, {}, {}
+    depths = []
     for i, im in ims.items():
         T = np.eye(4)
         T[:3] = im.cam_from_world().matrix()
@@ -153,7 +154,10 @@ def write_stereo_configs(dsp, D, n_src, min_points):
         for p2 in im.points2D:
             if p2.has_point3D():
                 X = dsp.points3D[p2.point3D_id].xyz
-                ok += (T[:3, :3] @ X + T[:3, 3])[2] > 0
+                z = (T[:3, :3] @ X + T[:3, 3])[2]
+                if z > 0:
+                    ok += 1
+                    depths.append(z)
         npts[i] = ok
         centre[i] = -T[:3, :3].T @ T[:3, 3]
         inst[i] = parse_view_name(im.name)[1]
@@ -181,9 +185,14 @@ def write_stereo_configs(dsp, D, n_src, min_points):
                 refs.append(ims[i].name)
                 f.write(ims[i].name + '\n' + ', '.join(src) + '\n')
     (D / 'stereo' / 'fusion.cfg').write_text(''.join(n + '\n' for n in refs))
+    # one depth search range for all views. COLMAP otherwise takes it per view from that view's
+    # sparse points and aborts the whole run on a view where that comes out empty.
+    d = np.asarray(depths)
+    dmin = float(max(0.05, 0.75 * np.percentile(d, 1)))
+    dmax = float(min(1.25 * np.percentile(d, 98), 2 * max_range))   # far points (windows) are cut later anyway
     print(f'  depth maps for {len(refs)}/{len(ims)} views; {len(ims) - len(refs)} left out (fewer than '
-          f'{min_points} sparse points or no source view)')
-    return refs
+          f'{min_points} sparse points or no source view); depth range {dmin:.2f}-{dmax:.1f} m')
+    return refs, dmin, dmax
 
 
 def read_ply(path):
@@ -429,7 +438,8 @@ def main():
                                       num_patch_match_src_images=args.src_images, undistort_options=uopt)
         if not (D / 'masks').exists() or sum(1 for _ in (D / 'masks').rglob('*.png')) < len(names):
             fusion_masks(views, names, D / 'masks', p)
-        refs = write_stereo_configs(pycolmap.Reconstruction(D / 'sparse'), D, args.src_images, args.min_sparse)
+        refs, dmin, dmax = write_stereo_configs(pycolmap.Reconstruction(D / 'sparse'), D, args.src_images,
+                                                args.min_sparse, args.max_range)
         if not refs:
             raise SystemExit('no view has enough sparse points for a depth map')
 
@@ -441,12 +451,14 @@ def main():
             o.gpu_index = args.gpu
             o.geom_consistency = True
             o.filter = True
+            o.depth_min, o.depth_max = dmin, dmax
             pycolmap.patch_match_stereo(D, workspace_format='COLMAP', options=o)
         else:
             run_cli(args.colmap or 'colmap', 'patch_match_stereo', '--workspace_path', D,
                     '--workspace_format', 'COLMAP', '--PatchMatchStereo.max_image_size', args.max_image_size,
                     '--PatchMatchStereo.gpu_index', args.gpu, '--PatchMatchStereo.geom_consistency', 'true',
-                    '--PatchMatchStereo.filter', 'true')
+                    '--PatchMatchStereo.filter', 'true', '--PatchMatchStereo.depth_min', f'{dmin:.4f}',
+                    '--PatchMatchStereo.depth_max', f'{dmax:.4f}')
         n_dm = sum((D / 'stereo' / 'depth_maps' / f'{r}.geometric.bin').exists() for r in refs)
         if n_dm == 0:
             raise SystemExit('PatchMatch produced no geometric depth maps -- see the log above')
