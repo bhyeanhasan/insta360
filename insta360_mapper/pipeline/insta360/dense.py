@@ -137,6 +137,55 @@ def fusion_masks(views, names, out_dir, p):
     print(f'  fusion masks: {len(names)} views ({n_people} with people)')
 
 
+def write_stereo_configs(dsp, D, n_src, min_points):
+    """patch-match.cfg / fusion.cfg with explicit lists. COLMAP takes each view's depth search
+    range from the sparse points that view sees, and aborts the whole run on a view that sees
+    none (plain wall, floor, everything masked). Such views are left out (no depth map), and
+    every view's sources are chosen among the kept views only -- the geometric pass needs the
+    sources' depth maps. Sources: most shared sparse points, other capture instants only (the 6
+    views of one instant share the camera centre: no baseline)."""
+    ims = {i: im for i, im in dsp.images.items() if im.has_pose}
+    npts, centre, inst = {}, {}, {}
+    for i, im in ims.items():
+        T = np.eye(4)
+        T[:3] = im.cam_from_world().matrix()
+        ok = 0
+        for p2 in im.points2D:
+            if p2.has_point3D():
+                X = dsp.points3D[p2.point3D_id].xyz
+                ok += (T[:3, :3] @ X + T[:3, 3])[2] > 0
+        npts[i] = ok
+        centre[i] = -T[:3, :3].T @ T[:3, 3]
+        inst[i] = parse_view_name(im.name)[1]
+    keep = sorted((i for i in ims if npts[i] >= min_points), key=lambda i: ims[i].name)
+    kset = set(keep)
+    pa, pb = [], []
+    for pt in dsp.points3D.values():
+        ids = sorted({e.image_id for e in pt.track.elements} & kset)
+        for a in range(len(ids)):
+            for b in range(a + 1, len(ids)):
+                pa.append(ids[a])
+                pb.append(ids[b])
+    pairs, cnt = np.unique(np.stack([pa, pb], 1), axis=0, return_counts=True) if pa else (np.zeros((0, 2), int), [])
+    nb = {i: [] for i in keep}
+    for (a, b), c in zip(pairs, cnt):
+        if inst[a] == inst[b] or np.linalg.norm(centre[a] - centre[b]) < 0.05:
+            continue
+        nb[a].append((c, b))
+        nb[b].append((c, a))
+    refs = []
+    with open(D / 'stereo' / 'patch-match.cfg', 'w') as f:
+        for i in keep:
+            src = [ims[j].name for c, j in sorted(nb[i], reverse=True)[:n_src]]
+            if src:
+                refs.append(ims[i].name)
+                f.write(ims[i].name + '\n' + ', '.join(src) + '\n')
+    (D / 'stereo' / 'fusion.cfg').write_text(''.join(n + '\n' for n in refs))
+    print(f'  depth maps for {len(refs)}/{len(ims)} views; {len(ims) - len(refs)} left out (fewer than '
+          f'{min_points} sparse points or no source view)')
+    return refs
+
+
 def read_ply(path):
     """Binary little-endian PLY vertices (as COLMAP writes them) -> xyz float64, rgb uint8."""
     types = {'float': 'f4', 'float32': 'f4', 'double': 'f8', 'uchar': 'u1', 'uint8': 'u1',
@@ -154,6 +203,8 @@ def read_ply(path):
                 props.append((name, '<' + types[t]))
             elif line == 'end_header':
                 break
+        if n == 0:
+            return np.zeros((0, 3)), np.zeros((0, 3), np.uint8)
         if fmt != 'binary_little_endian':
             raise SystemExit(f'{path}: expected a binary little-endian PLY, got {fmt}')
         v = np.frombuffer(f.read(n * np.dtype(props).itemsize), dtype=props, count=n)
@@ -174,7 +225,7 @@ def read_colmap_array(path):
     return a.reshape((w, h, c), order='F').transpose(1, 0, 2).squeeze()
 
 
-def fingerprint(model_dir):
+def fingerprint(model_dir, intrinsics=True):
     """What the depth maps depend on: every posed view's name, pose and intrinsics, rounded
     (0.1 mm, 1e-6 rad) so that re-writing the same SfM (reconstruct.py does on every run)
     does not count as a change, while a re-scale (--camera-height) or a new SfM does."""
@@ -185,7 +236,8 @@ def fingerprint(model_dir):
         cam = rec.cameras[im.camera_id]
         h.update(im.name.encode())
         h.update((np.round(M[:, :3], 6) + 0.0).tobytes() + (np.round(M[:, 3], 4) + 0.0).tobytes())
-        h.update((np.round(np.asarray(cam.params, float), 3) + 0.0).tobytes() + f'{cam.width}x{cam.height}'.encode())
+        if intrinsics:
+            h.update((np.round(np.asarray(cam.params, float), 3) + 0.0).tobytes() + f'{cam.width}x{cam.height}'.encode())
     return h.hexdigest()
 
 
@@ -319,6 +371,9 @@ def main():
                          '-w $PWD colmap/colmap colmap" (default: pycolmap with CUDA, else "colmap" on PATH)')
     ap.add_argument('--max-image-size', type=int, default=1280, help='views are 1280x1024; smaller = faster, sparser')
     ap.add_argument('--src-images', type=int, default=20, help='source views per depth map')
+    ap.add_argument('--min-sparse', type=int, default=20,
+                    help='views seeing fewer sparse SfM points get no depth map (COLMAP needs them for '
+                         'the depth range)')
     ap.add_argument('--gpu', default='-1', help='GPU index(es), e.g. 0 or 0,1 (-1 = all)')
     ap.add_argument('--cache-gb', type=float, default=16, help='RAM for depth maps during fusion')
     ap.add_argument('--min-views', type=int, default=3, help='a fused point must be seen in this many views')
@@ -352,23 +407,31 @@ def main():
     names = sorted(im.name for im in rec.images.values() if im.has_pose)
     lo, hi = C.min(0) - args.max_range, C.max(0) + args.max_range
 
-    fp, fpf, done_mvs = fingerprint(final), D / 'sfm_fingerprint.txt', D / 'depth_maps.done'
-    have_mvs = done_mvs.exists() and fpf.exists() and fpf.read_text().strip() == fp
-    if args.redo_mvs or not have_mvs:
-        if D.exists() and not args.redo_mvs:
-            print('  the SfM changed since the depth maps were made (or they are incomplete): recomputing')
+    fp, done_mvs = fingerprint(final), D / 'depth_maps.done'
+    # the workspace matches this SfM if its (undistorted) model has the same views and poses
+    same = (D / 'sparse' / 'images.bin').exists() and \
+        fingerprint(D / 'sparse', intrinsics=False) == fingerprint(final, intrinsics=False)
+    if args.redo_mvs or not (same and done_mvs.exists()):
         backend = pick_backend(args.colmap)
-        print(f'[undistort] {len(names)} views -> {D}  (backend: {backend})')
-        if D.exists():
-            shutil.rmtree(D)
-        D.mkdir(parents=True)
-        # pycolmap reads the rig model the SfM wrote; the views are already pinhole, so this
-        # only lays out the COLMAP dense workspace (images/, sparse/, stereo/ + patch-match.cfg)
-        uopt = pycolmap.UndistortCameraOptions()
-        uopt.max_image_size = args.max_image_size
-        pycolmap.undistort_images(D, final, views, output_type='COLMAP',
-                                  num_patch_match_src_images=args.src_images, undistort_options=uopt)
-        fusion_masks(views, names, D / 'masks', p)
+        if same and not args.redo_mvs:
+            print(f'[stereo] resuming in {D}: views that already have depth maps are skipped')
+        else:
+            if D.exists():
+                print('  the SfM changed since the depth maps were made (or --redo-mvs): recomputing')
+                shutil.rmtree(D)
+            print(f'[undistort] {len(names)} views -> {D}  (backend: {backend})')
+            D.mkdir(parents=True)
+            # pycolmap reads the rig model the SfM wrote; the views are already pinhole, so this
+            # only lays out the COLMAP dense workspace (images/, sparse/, stereo/)
+            uopt = pycolmap.UndistortCameraOptions()
+            uopt.max_image_size = args.max_image_size
+            pycolmap.undistort_images(D, final, views, output_type='COLMAP',
+                                      num_patch_match_src_images=args.src_images, undistort_options=uopt)
+        if not (D / 'masks').exists() or sum(1 for _ in (D / 'masks').rglob('*.png')) < len(names):
+            fusion_masks(views, names, D / 'masks', p)
+        refs = write_stereo_configs(pycolmap.Reconstruction(D / 'sparse'), D, args.src_images, args.min_sparse)
+        if not refs:
+            raise SystemExit('no view has enough sparse points for a depth map')
 
         print(f'[stereo] PatchMatch depth maps, photometric + geometric (the long part)', flush=True)
         ts = time.time()
@@ -384,11 +447,10 @@ def main():
                     '--workspace_format', 'COLMAP', '--PatchMatchStereo.max_image_size', args.max_image_size,
                     '--PatchMatchStereo.gpu_index', args.gpu, '--PatchMatchStereo.geom_consistency', 'true',
                     '--PatchMatchStereo.filter', 'true')
-        n_dm = len(list((D / 'stereo' / 'depth_maps').rglob('*.geometric.bin')))
+        n_dm = sum((D / 'stereo' / 'depth_maps' / f'{r}.geometric.bin').exists() for r in refs)
         if n_dm == 0:
             raise SystemExit('PatchMatch produced no geometric depth maps -- see the log above')
-        print(f'  {n_dm}/{len(names)} depth maps in {(time.time() - ts) / 60:.1f} min')
-        fpf.write_text(fp)
+        print(f'  {n_dm}/{len(refs)} depth maps in {(time.time() - ts) / 60:.1f} min')
         done_mvs.touch()
         if fused.exists():
             fused.unlink()
@@ -426,10 +488,10 @@ def main():
     lift = None
     base = work / 'sfm' / 'lifted-sfm.h5'           # build_keyframes' SfM-only lift
     if not base.exists() and m.lifted.exists():
-        shutil.copy2(m.lifted, base)                 # keyframes from before this branch
+        shutil.copyfile(m.lifted, base)                 # keyframes from before this branch
     if args.no_lift:
         if base.exists():
-            shutil.copy2(base, m.lifted)
+            shutil.copyfile(base, m.lifted)
         print('[lift] skipped (--no-lift): lifted-points.h5 is SfM-only')
     elif not base.exists() or not m.feats.exists():
         print('[lift] skipped: run build_keyframes.py first')
@@ -438,11 +500,15 @@ def main():
         lift = dense_lift(m, rec, pycolmap.Reconstruction(D / 'sparse'), D, base, args.max_range,
                           args.lift_edge_tol, args.lift_check_tol, args.force_lift)
         if lift is None:
-            shutil.copy2(base, m.lifted)
+            shutil.copyfile(base, m.lifted)
 
     # ---- clean
     xyz, rgb = read_ply(fused)
     n0 = len(xyz)
+    if n0 == 0:
+        fused.unlink()
+        raise SystemExit('stereo fusion produced no points -- see the [fusion] log above (missing depth or '
+                         'normal maps?); fix and re-run, or --no-dense')
     print(f'[clean] fused cloud: {n0:,} points')
     near = cKDTree(C).query(xyz, k=1, workers=-1)[0] <= args.max_range
     xyz, rgb = xyz[near], rgb[near]
@@ -461,8 +527,8 @@ def main():
     if not args.keep_sparse_cloud:
         sparse = cloud / 'sparse_points.pcd'
         if not sparse.exists() and m.cloud_raw.exists():   # older build_keyframes: all_raw is still sparse
-            shutil.copy2(m.cloud_raw, sparse)
-        shutil.copy2(out, m.cloud_raw)
+            shutil.copyfile(m.cloud_raw, sparse)
+        shutil.copyfile(out, m.cloud_raw)
         print(f'-> {m.cloud_raw} is now the dense cloud (sparse kept in {sparse.name})')
     info = {'lift': lift, 'fused_points': int(n0), 'points': int(len(xyz)), 'max_range_m': args.max_range,
             'voxel_m': args.voxel, 'min_views': args.min_views, 'map_cloud': not args.keep_sparse_cloud}

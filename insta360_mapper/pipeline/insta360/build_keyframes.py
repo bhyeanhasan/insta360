@@ -89,7 +89,7 @@ def main():
     m.images.mkdir(parents=True)
 
     # ---- cloud
-    shutil.copy2(S / 'trajectory_imu.tum', m.traj)
+    shutil.copyfile(S / 'trajectory_imu.tum', m.traj)
     pts = [(P.xyz, P.color) for P in rec.points3D.values()
            if P.track.length() >= p['min_track_len'] and P.error <= p['max_reproj_px']]
     xyz_all = np.array([x for x, _ in pts], np.float32).reshape(-1, 3)
@@ -126,7 +126,7 @@ def main():
         for im in ims:
             s, idx = parse_view_name(im.name)
             fn = kf_name(s, idx)
-            shutil.copy2(work / 'views' / im.name, m.images / fn)
+            shutil.copyfile(work / 'views' / im.name, m.images / fn)
             g = fdst.create_group(fn)
             for k in fsrc[im.name].keys():
                 g.create_dataset(k, data=fsrc[im.name][k][:])
@@ -168,7 +168,7 @@ def main():
                         'q_world_cam': Rotation.from_matrix(T_wc[:3, :3]).as_quat().tolist(),
                         't_world_odom': T_wi[:3, 3].tolist(),
                         'q_world_odom': Rotation.from_matrix(T_wi[:3, :3]).as_quat().tolist()})
-    shutil.copy2(m.lifted, S / 'lifted-sfm.h5')     # SfM-only lift, the base dense.py adds to
+    shutil.copyfile(m.lifted, S / 'lifted-sfm.h5')     # SfM-only lift, the base dense.py adds to
     e = np.concatenate(errs) if errs else np.zeros(1)
     print(f'keyframes: {len(kfs)} views; lifted {n_lift}/{n_kp} keypoints '
           f'({100 * n_lift / max(n_kp, 1):.1f}%), median reproj {np.median(e):.2f} px')

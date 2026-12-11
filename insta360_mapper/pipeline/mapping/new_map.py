@@ -53,10 +53,10 @@ def stage_cloud(m, slam_output, voxel, backdrop_max):
     m.cloud_dir.mkdir(parents=True, exist_ok=True)
     mb = pcd_src.stat().st_size / 1e6
     print(f'[1/3] {pcd_src} -> {m.cloud_raw}  ({mb:.0f} MB)')
-    shutil.copy2(pcd_src, m.cloud_raw)
-    shutil.copy2(tum_src, m.traj)
+    shutil.copyfile(pcd_src, m.cloud_raw)
+    shutil.copyfile(tum_src, m.traj)
     if (src / 'trajectory.png').exists():
-        shutil.copy2(src / 'trajectory.png', m.cloud_dir / 'trajectory.png')
+        shutil.copyfile(src / 'trajectory.png', m.cloud_dir / 'trajectory.png')
 
     derive_cloud(m, voxel, backdrop_max)
 

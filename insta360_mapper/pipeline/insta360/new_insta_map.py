@@ -73,7 +73,7 @@ def main():
         insta360=ins,
     )
     if calib:
-        shutil.copy2(calib, m.root / 'calibration_kalibr.yaml')   # the map owns its calibration
+        shutil.copyfile(calib, m.root / 'calibration_kalibr.yaml')   # the map owns its calibration
     print(f'created {m.root}/' + ('  (calibration copied to calibration_kalibr.yaml)' if calib else ''))
     if args.set_default:
         print(f'default map -> {mapdb.set_default(m.id)}')

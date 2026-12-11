@@ -766,7 +766,9 @@ def main():
     final = S / 'final'
     if final.exists():
         shutil.rmtree(final)
-    shutil.copytree(S / final_src, final)
+    final.mkdir(parents=True)
+    for f in (S / final_src).iterdir():         # contents only (no permission copy: some disks refuse chmod)
+        shutil.copyfile(f, final / f.name)
     rec = pycolmap.Reconstruction(final)
     al = dict(al)
     h = camera_height(rec, cams, meta)

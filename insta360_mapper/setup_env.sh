@@ -19,9 +19,19 @@ PY
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 mkdir -p third_party
-[[ -d third_party/Hierarchical-Localization ]] || \
-    git clone --recursive https://github.com/cvg/Hierarchical-Localization.git third_party/Hierarchical-Localization
-python -m pip install -e third_party/Hierarchical-Localization
+HLOC_URL=https://github.com/cvg/Hierarchical-Localization.git
+HLOC_DIR=third_party/Hierarchical-Localization
+if [[ ! -d $HLOC_DIR/hloc ]]; then
+    rm -rf "$HLOC_DIR"
+    if ! git clone --recursive "$HLOC_URL" "$HLOC_DIR"; then
+        # some disks (exFAT/NTFS/NAS mounts) refuse the chmod git needs: clone into $HOME instead
+        rm -rf "$HLOC_DIR"
+        HLOC_DIR="$HOME/src/Hierarchical-Localization"
+        echo "!! git cannot clone on this disk -- using $HLOC_DIR"
+        [[ -d $HLOC_DIR/hloc ]] || { rm -rf "$HLOC_DIR"; mkdir -p "$(dirname "$HLOC_DIR")"; git clone --recursive "$HLOC_URL" "$HLOC_DIR"; }
+    fi
+fi
+python -m pip install -e "$HLOC_DIR"
 # after hloc: hloc pulls the latest LightGlue as a dependency; the pinned commit must win
 python -m pip install "lightglue @ git+https://github.com/cvg/LightGlue@eb42fee2d71449efb0aa5c10549752b5d75384d8"
 # dense cloud (Linux + NVIDIA): the CUDA build of pycolmap -- same module, same version, adds
